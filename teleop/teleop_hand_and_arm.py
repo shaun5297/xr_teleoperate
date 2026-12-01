@@ -1,5 +1,6 @@
 import time
 import argparse
+import json
 from multiprocessing import Value, Array, Lock
 import threading
 import logging_mp
@@ -62,6 +63,33 @@ def on_press(key):
     else:
         logger_mp.warning(f"[on_press] {key} was pressed, but no action is defined for this key.")
 
+def handle_quest_buttons(tele_data, previous, returning, has_start_pose):
+    pressed = {
+        key for key, active in (
+            ("q", tele_data.left_ctrl_bButton),
+            ("r", tele_data.left_ctrl_aButton),
+            ("a", tele_data.right_ctrl_aButton),
+            ("s", tele_data.right_ctrl_bButton),
+        ) if active
+    }
+    new_buttons = pressed - previous
+    if "q" in new_buttons:
+        on_press("q")
+        return pressed, returning
+    if "a" in new_buttons:
+        if has_start_pose:
+            returning = True
+            on_press("r")
+        else:
+            logger_mp.info("No start pose configured. Set --start-pose to enable A.")
+    elif "r" in new_buttons:
+        returning = False
+        on_press("r")
+    if "s" in new_buttons and START:
+        on_press("s")
+    return pressed, returning
+
+
 def get_state() -> dict:
     """Return current heartbeat state"""
     global START, STOP, RECORD_RUNNING, READY
@@ -88,6 +116,8 @@ if __name__ == '__main__':
     parser.add_argument('--headless', action='store_true', help='Enable headless mode (no display)')
     parser.add_argument('--sim', action = 'store_true', help = 'Enable isaac simulation mode')
     parser.add_argument('--ipc', action = 'store_true', help = 'Enable IPC server to handle input; otherwise enable sshkeyboard')
+    parser.add_argument('--quest-buttons', action='store_true', help='Use Quest X to follow, Y to exit, A to return to start, and B to record')
+    parser.add_argument('--start-pose', help='Override the G1_29 Quest reset pose with a JSON file (14 joint angles in radians, left arm first)')
     # record mode and task info
     parser.add_argument('--record', action = 'store_true', help = 'Enable data recording mode')
     parser.add_argument('--task-dir', type = str, default = './utils/data/', help = 'path to save data')
@@ -98,6 +128,21 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
     logger_mp.debug(f"args: {args}")
+    if args.quest_buttons and args.input_mode != "controller":
+        parser.error("--quest-buttons requires --input-mode controller.")
+    start_pose = None
+    if args.start_pose and (not args.quest_buttons or args.arm != "G1_29"):
+        parser.error("--start-pose requires --quest-buttons and --arm G1_29.")
+    if args.quest_buttons and args.arm == "G1_29":
+        pose_path = args.start_pose or os.path.join(current_dir, "config", "g1d_parcel_start_pose.json")
+        try:
+            import numpy as np
+            with open(pose_path, encoding="utf-8") as pose_file:
+                start_pose = np.asarray(json.load(pose_file), dtype=float)
+            if start_pose.shape != (14,) or not np.all(np.isfinite(start_pose)):
+                raise ValueError("expected 14 finite joint angles")
+        except (OSError, TypeError, ValueError) as exc:
+            parser.error(f"Invalid start pose {pose_path}: {exc}")
 
     if args.ee == "dex1_internal" and args.motion:
         parser.error("--ee dex1_internal does not currently support --motion.")
@@ -115,7 +160,7 @@ if __name__ == '__main__':
             ipc_server = IPC_Server(on_press=on_press,get_state=get_state)
             ipc_server.start()
         # sshkeyboard communication mode
-        else:
+        elif not args.quest_buttons or sys.stdin.isatty():
             listen_keyboard_thread = threading.Thread(target=listen_keyboard, 
                                                       kwargs={"on_press": on_press, "until": None, "sequential": False,}, 
                                                       daemon=True)
@@ -168,6 +213,12 @@ if __name__ == '__main__':
         # arm
         if args.arm == "G1_29":
             arm_ik = G1_29_ArmIK()
+            if start_pose is not None:
+                import pinocchio as pin
+                start_pose_model = arm_ik.reduced_robot.model
+                if np.any(start_pose < start_pose_model.lowerPositionLimit) or np.any(start_pose > start_pose_model.upperPositionLimit):
+                    raise ValueError("Start pose is outside the arm model joint limits.")
+                start_pose_data = start_pose_model.createData()
             if args.ee == "dex1_internal":
                 arm_ctrl = G1_29_Arm_Internal_Dex1_Controller(left_gripper_value, right_gripper_value, dual_gripper_data_lock, dual_gripper_state_array,
                                                               dual_gripper_action_array, motion_mode=args.motion, simulation_mode=args.sim, xr_motion_data_ready_in=xr_motion_data_ready)
@@ -277,7 +328,15 @@ if __name__ == '__main__':
         logger_mp.info("🔴  Press [q] to stop and exit the program.")
         logger_mp.info("⚠️  IMPORTANT: Please keep your distance and stay safe.")
         READY = True                  # now ready to (1) enter START state
+        quest_pressed = set()
+        returning_to_start = False
+        if args.quest_buttons:
+            logger_mp.info("Quest: X follow | Y exit | A return to start | B record/save.")
         while not START and not STOP: # wait for start or stop signal.
+            if args.quest_buttons:
+                quest_pressed, returning_to_start = handle_quest_buttons(
+                    tv_wrapper.get_tele_data(), quest_pressed, returning_to_start, start_pose is not None
+                )
             time.sleep(0.033)
             if camera_config['head_camera']['enable_zmq'] and xr_need_local_img:
                 head_img = img_clients['head_camera'].get_frame()
@@ -306,6 +365,14 @@ if __name__ == '__main__':
                 if args.record:
                     right_wrist_img = img_clients['right_wrist_camera'].get_frame()
 
+            if args.quest_buttons:
+                tele_data = tv_wrapper.get_tele_data()
+                quest_pressed, returning_to_start = handle_quest_buttons(
+                    tele_data, quest_pressed, returning_to_start, start_pose is not None
+                )
+                if STOP:
+                    break
+
             # record mode
             if args.record and RECORD_TOGGLE:
                 RECORD_TOGGLE = False
@@ -321,7 +388,8 @@ if __name__ == '__main__':
                         publish_reset_category(1, reset_pose_publisher)
 
             # get xr's tele data
-            tele_data = tv_wrapper.get_tele_data()
+            if not args.quest_buttons:
+                tele_data = tv_wrapper.get_tele_data()
             if args.ee in ("dex3", "inspire_ftp", "inspire_dfx", "brainco")  and args.input_mode == "hand":
                 with left_hand_pos_array.get_lock():
                     left_hand_pos_array[:] = tele_data.left_hand_pos.flatten()
@@ -354,7 +422,7 @@ if __name__ == '__main__':
             # high level control
             if args.input_mode == "controller" and args.motion:
                 # quit teleoperate
-                if tele_data.right_ctrl_aButton:
+                if not args.quest_buttons and tele_data.right_ctrl_aButton:
                     START = False
                     STOP = True
                 # command robot to enter damping mode. soft emergency stop function
@@ -371,7 +439,11 @@ if __name__ == '__main__':
 
             # solve ik using motor data and wrist pose, then use ik results to control arms.
             time_ik_start = time.time()
-            sol_q, sol_tauff  = arm_ik.solve_ik(tele_data.left_wrist_pose, tele_data.right_wrist_pose, current_lr_arm_q, current_lr_arm_dq)
+            if returning_to_start:
+                sol_q = start_pose
+                sol_tauff = pin.computeGeneralizedGravity(start_pose_model, start_pose_data, current_lr_arm_q)
+            else:
+                sol_q, sol_tauff = arm_ik.solve_ik(tele_data.left_wrist_pose, tele_data.right_wrist_pose, current_lr_arm_q, current_lr_arm_dq)
             time_ik_end = time.time()
             logger_mp.debug(f"ik:\t{round(time_ik_end - time_ik_start, 6)}")
             arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)
@@ -546,7 +618,7 @@ if __name__ == '__main__':
         try:
             if args.ipc:
                 ipc_server.stop()
-            else:
+            elif 'listen_keyboard_thread' in locals():
                 stop_listening()
                 listen_keyboard_thread.join()
         except Exception as e:
